@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Event-Driven AWS Infrastructure via CloudFormation: EC2 instance with IAM role
+  for S3 access, versioned/encrypted S3 bucket, Lambda function triggered on
+  s3:ObjectCreated:* events, and SNS topic for success notifications.
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: s3-lambda-sns-demo
+    Description: Prefix for naming and tagging resources.
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t2.micro
+      - t2.small
+    Description: EC2 instance type.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI fetched from SSM Parameter Store.
+
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address to subscribe to the SNS topic (must confirm subscription email).
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  # ============================================================
+  # 1. SNS Topic (and optional Email Subscription)
+  # ============================================================
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectPrefix}-s3-event-topic'
+      DisplayName: S3 Upload Lambda Notification
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectPrefix
+
+  NotificationEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ============================================================
+  # 2. Lambda Execution Role & Function (Python 3.12 inline code)
+  # ============================================================
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectPrefix}-lambda-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishToNotificationTopic
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NotificationTopic
+        - PolicyName: ReadUploadedS3Objects
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${AWS::StackName}-uploads-${AWS::AccountId}-${AWS::Region}/*'
+
+  S3EventProcessorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectPrefix}-s3-processor'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import urllib.parse
+          import boto3
+
+          sns = boto3.client("sns")
+          SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
+
+          def lambda_handler(event, context):
+              print("Received S3 event:", json.dumps(event))
+              processed = []
+
+              for record in event.get("Records", []):
+                  event_name = record.get("eventName", "UnknownEvent")
+                  event_time = record.get("eventTime", "")
+                  s3_info = record.get("s3", {})
+                  bucket_name = s3_info.get("bucket", {}).get("name", "")
+                  obj_key = urllib.parse.unquote_plus(s3_info.get("object", {}).get("key", ""))
+                  obj_size = s3_info.get("object", {}).get("size", 0)
+
+                  item = {
+                      "event": event_name,
+                      "time": event_time,
+                      "bucket": bucket_name,
+                      "key": obj_key,
+                      "size_bytes": obj_size,
+                      "request_id": context.aws_request_id,
+                  }
+                  processed.append(item)
+
+                  message = (
+                      f"Lambda Trigger Successful!\n\n"
+                      f"Event:      {event_name}\n"
+                      f"Time:       {event_time}\n"
+                      f"Bucket:     {bucket_name}\n"
+                      f"Object Key: {obj_key}\n"
+                      f"Size:       {obj_size} bytes\n"
+                      f"Request ID: {context.aws_request_id}\n"
+                  )
+
+                  sns.publish(
+                      TopicArn=SNS_TOPIC_ARN,
+                      Subject=f"S3 Upload Processed: {obj_key}"[:100],
+                      Message=message,
+                  )
+
+              return {
+                  "statusCode": 200,
+                  "body": json.dumps({"processed_count": len(processed), "items": processed}),
+              }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectPrefix
+
+  # Permission created BEFORE attaching S3 NotificationConfiguration (avoids circular dependency)
+  S3InvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt S3EventProcessorLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-uploads-${AWS::AccountId}-${AWS::Region}'
+
+  # ============================================================
+  # 3. S3 Bucket with Automatic Lambda Event Trigger
+  # ============================================================
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: S3InvokeLambdaPermission
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-uploads-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt S3EventProcessorLambda.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectPrefix
+
+  # ============================================================
+  # 4. EC2 Instance with Least-Privilege IAM Role for S3 Access
+  # ============================================================
+  Ec2S3AccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectPrefix}-ec2-s3-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Enables secure AWS Systems Manager Session Manager access without opening SSH port 22
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ScopedS3BucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt UploadBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource: !Sub '${UploadBucket.Arn}/*'
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref Ec2S3AccessRole
+
+  Ec2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Minimal security group (no inbound ports required; use SSM Session Manager)
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-ec2-sg'
+
+  AppEC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref Ec2InstanceProfile
+      SecurityGroupIds:
+        - !Ref Ec2SecurityGroup
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          echo "TARGET_BUCKET=${UploadBucket}" >> /etc/environment
+          echo "SNS_TOPIC_ARN=${NotificationTopic}" >> /etc/environment
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectPrefix}-ec2-s3-client'
+        - Key: Project
+          Value: !Ref ProjectPrefix
+
+Outputs:
+  EC2InstanceId:
+    Description: ID of the EC2 instance with S3 IAM role
+    Value: !Ref AppEC2Instance
+
+  EC2IamRoleArn:
+    Description: IAM Role ARN attached to the EC2 instance
+    Value: !GetAtt Ec2S3AccessRole.Arn
+
+  S3BucketName:
+    Description: Name of the S3 bucket triggering Lambda on object creation
+    Value: !Ref UploadBucket
+
+  LambdaFunctionName:
+    Description: Name of the S3 event processor Lambda function
+    Value: !Ref S3EventProcessorLambda
+
+  LambdaFunctionArn:
+    Description: ARN of the Lambda function
+    Value: !GetAtt S3EventProcessorLambda.Arn
+
+  SnsTopicArn:
+    Description: ARN of the SNS notification topic
+    Value: !Ref NotificationTopic
+
+  TestUploadCommand:
+    Description: Run from the EC2 instance (via SSM) to trigger the full S3 -> Lambda -> SNS flow
+    Value: !Sub 'echo "hello from EC2" > test.txt && aws s3 cp test.txt s3://${UploadBucket}/test.txt'
